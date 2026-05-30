@@ -10,7 +10,8 @@ and (in a future step) transcription.
 - New CLI `convorec` (uv + Python 3.13) with four subcommands: `start`, `stop`,
   `status`, `devices`.
 - Captures the microphone and the system output stream **into two separate
-  FLAC tracks** within one recording session, via a single `ffmpeg` process.
+  FLAC tracks** within one recording session, via two `ffmpeg` processes (one
+  per source).
 - Resolves capture devices automatically (default mic + default sink's monitor)
   with `--mic` / `--system` overrides and a `devices` listing command.
 - Manages recording lifecycle: at most one active session, graceful stop with
@@ -26,8 +27,8 @@ None. This is the first change (Step 1 of 1 for the initial tool).
 
 - `cli`: argparse surface and dispatch for `start`/`stop`/`status`/`devices`.
 - `devices`: pactl-based discovery of default source, sink→monitor, listing.
-- `recorder`: builds and runs the single `ffmpeg` capture process; stops it
-  cleanly.
+- `recorder`: builds and runs the two `ffmpeg` capture processes (one per
+  source); stops them cleanly.
 - `session`: session directory, naming (`<date_time>[_name]`), and the
   `session.json` metadata sidecar.
 - `state`: thin active-recording index at `~/.local/state/convorec/current.json`.
@@ -35,9 +36,10 @@ None. This is the first change (Step 1 of 1 for the initial tool).
 
 ## External tool usage
 
-- `ffmpeg` (capture/encode): one process with two PulseAudio inputs (mic source
-  + sink monitor), each mapped to its own FLAC output file. Stopped via SIGINT
-  so both containers finalize cleanly.
+- `ffmpeg` (capture/encode): two processes, one per PulseAudio source (mic
+  source + sink monitor), each writing its own FLAC output file. Stopped via
+  SIGINT so both containers finalize cleanly. (A single process with two
+  `-f pulse` inputs deadlocks on this stack — see design.md.)
 - `pactl` (device discovery): `get-default-source`, `get-default-sink`
   (→ `<sink>.monitor`), and `list sources` for the `devices` command and the
   monitor fallback.
@@ -47,7 +49,7 @@ None. This is the first change (Step 1 of 1 for the initial tool).
 Introduces both on-disk contracts from scratch:
 
 - `~/.local/state/convorec/current.json` — thin index of the active recording
-  (pid, session directory path).
+  (capture pids, session directory path).
 - `<session>/session.json` — self-contained session metadata; the source of
   truth during recording. Includes `schema_version` (=1) and `convorec_version`
   for forward compatibility, per-track `role`/`path`/`device`/`offset_seconds`,

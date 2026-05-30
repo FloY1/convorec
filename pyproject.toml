@@ -1,0 +1,29 @@
+[project]
+name = "convorec"
+version = "0.1.0"
+description = "Record both sides of a conversation — microphone and system output — into two FLAC tracks."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+convorec = "convorec.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["uv_build>=0.8,<0.9"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "convorec"
+module-root = ""
+
+[tool.pytest.ini_options]
+markers = [
+    "smoke: opt-in tests that record real audio (deselected by default)",
+]
+addopts = "-m 'not smoke'"

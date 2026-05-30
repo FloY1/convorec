@@ -26,26 +26,35 @@ the implementation decisions for the `bootstrap-recording-cli` change.
 
 ## Decisions
 
-### One ffmpeg process, two outputs
-Capture with a single `ffmpeg` invocation taking two `-f pulse` inputs (mic
-source and the sink monitor) and mapping each to its own FLAC file:
+### Two ffmpeg processes, one per source
+Capture each source with its own `ffmpeg` invocation, each writing one FLAC
+file:
 
 ```
-ffmpeg -f pulse -i <mic_source> -f pulse -i <monitor_source> \
-       -map 0:a -c:a flac <dir>/mic.flac \
-       -map 1:a -c:a flac <dir>/system.flac
+ffmpeg -nostdin -f pulse -i <mic_source>     -c:a flac <dir>/mic.flac
+ffmpeg -nostdin -f pulse -i <monitor_source> -c:a flac <dir>/system.flac
 ```
 
-*Why over alternatives:* two separate `pw-record`/`parec` processes would risk
-drift between tracks and double the lifecycle bookkeeping; a single process
-gives a shared start (offset 0 for both tracks) and one PID to manage. The
-ffmpeg command lives behind a pure `build_ffmpeg_cmd(...)` function so it can be
-unit-tested without spawning anything.
+The two processes are spawned back-to-back, so both tracks share an effectively
+common start (offset 0). `build_ffmpeg_cmd(device, out_path)` is a pure
+function so each command can be unit-tested without spawning anything.
+
+*Why not a single process with two `-f pulse` inputs (originally preferred):*
+verified on the target machine (ffmpeg 4.4.2 + PipeWire-pulse) that one ffmpeg
+process reading **two** `-f pulse` inputs deadlocks — ffmpeg interleaves input
+reads on a single thread and blocks on the lagging input (a sink monitor that
+PipeWire suspends while idle delivers no frames), so neither track captures any
+audio and the process never honors even `-t`. Two independent processes each
+read a single pulse stream and stop cleanly on SIGINT (FLAC finalized, correct
+duration), at the cost of two PIDs to manage and a sub-frame start skew that is
+negligible for conversation recording (and recordable later via
+`offset_seconds`, which stays 0 today).
 
 ### Clean stop via SIGINT
-`stop` sends SIGINT to the ffmpeg process; ffmpeg finalizes both FLAC containers
+`stop` sends SIGINT to both ffmpeg processes; each finalizes its FLAC container
 on SIGINT. The system waits for exit with a timeout, escalating to SIGTERM then
-SIGKILL only if ffmpeg hangs, and warns that the tail may be lost in that case.
+SIGKILL only if a process hangs, and warns that the tail may be lost in that
+case.
 
 *Why:* a hard kill would leave truncated/invalid FLAC, violating the
 clean-finalization requirement.
@@ -53,11 +62,13 @@ clean-finalization requirement.
 ### session.json is the source of truth; current.json is a thin index
 Each session writes `session.json` (schema below) and is the authority for
 status during recording. `~/.local/state/convorec/current.json` holds only
-`{pid, session_dir}` as a fast pointer to the active session.
+`{pids, session_dir}` as a fast pointer to the active session, where `pids`
+lists both capture processes (mic + system).
 
 *Why:* keeps status/recovery logic anchored to one self-contained record;
 stale-state recovery is "read session.json, check pid liveness with
-`os.kill(pid, 0)`, downgrade `recording` → `interrupted` if dead."
+`os.kill(pid, 0)`, downgrade `recording` → `interrupted` if none of the pids is
+still alive."
 
 ### session.json shape (data contract, schema_version = 1)
 ```jsonc
@@ -78,8 +89,8 @@ stale-state recovery is "read session.json, check pid liveness with
 }
 ```
 Track `path` is relative to the session directory so sessions stay portable.
-`offset_seconds` is always 0 today (single process) but exists so a future
-multi-process capture can record real drift.
+`offset_seconds` is 0 today (the two processes start back-to-back) but exists so
+a future capture can record any measured start skew between tracks.
 
 ### Device discovery via pactl
 `devices` parses `pactl` output. Defaults: `pactl get-default-source` (mic) and
