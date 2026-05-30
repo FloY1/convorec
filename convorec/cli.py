@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 from datetime import datetime, timezone
@@ -28,6 +29,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop", help="stop the active recording")
     sub.add_parser("status", help="report whether a recording is active")
     sub.add_parser("devices", help="list capturable sources")
+
+    sub.add_parser("tray", help="run the system-tray indicator")
+    install = sub.add_parser(
+        "install-tray", help="register the tray indicator to start at login"
+    )
+    install.add_argument(
+        "--uninstall", action="store_true", help="remove the login autostart entry"
+    )
     return parser
 
 
@@ -163,11 +172,50 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_tray(args: argparse.Namespace, *, _exec=os.execv) -> int:
+    """Launch the indicator on the system python3 (which carries python3-gi).
+
+    convorec itself may run under a uv-isolated interpreter that cannot see the
+    system GTK bindings, so we hand off to ``/usr/bin/python3`` running the
+    standalone ``tray_app.py`` next to this module. ``os.execv`` replaces this
+    process, so the call does not return on success.
+    """
+    from convorec import tray_core
+
+    python = tray_core.system_python()
+    app = str(Path(__file__).with_name("tray_app.py"))
+    _exec(python, [python, app])
+    return 0  # pragma: no cover - execv does not return on success
+
+
+def cmd_install_tray(args: argparse.Namespace) -> int:
+    """Register (or remove) the login-autostart entry for the tray indicator."""
+    from convorec import tray_core
+
+    if args.uninstall:
+        removed = tray_core.remove_autostart()
+        print("Autostart removed." if removed else "No autostart entry to remove.")
+        return 0
+
+    convorec = tray_core.convorec_executable() or "convorec"
+    path = tray_core.write_autostart(f"{convorec} tray")
+    print(f"Autostart installed: {path}")
+
+    ok, message = tray_core.probe_prerequisites(tray_core.system_python())
+    print(message)
+    if not ok:
+        return 1
+    print("Run `convorec tray` now, or it will start on next login.")
+    return 0
+
+
 _HANDLERS = {
     "start": cmd_start,
     "stop": cmd_stop,
     "status": cmd_status,
     "devices": cmd_devices,
+    "tray": cmd_tray,
+    "install-tray": cmd_install_tray,
 }
 
 
