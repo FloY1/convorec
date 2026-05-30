@@ -1,0 +1,44 @@
+schema: spec-driven-custom
+
+# Project context — shown to AI when creating artifacts.
+context: |
+  convorec — Linux CLI utility that records conversations by capturing the
+  microphone and the system output stream simultaneously into separate FLAC
+  tracks.
+
+  Tech stack: uv + Python 3.13 (requires-python = ">=3.13"). Zero pip runtime
+  dependencies — stdlib only (argparse). pytest in the dev group.
+
+  Audio stack: PipeWire with PulseAudio compatibility (pipewire-pulse) on
+  Ubuntu. Capture is a single ffmpeg process taking two PulseAudio inputs
+  (mic source + default sink's .monitor); device discovery via pactl.
+
+  Package layout (one module = one responsibility):
+    cli       — argparse, subcommand dispatch (start/stop/status/devices)
+    devices   — pactl queries: default source, sink->monitor, device listing
+    recorder  — build ffmpeg command, spawn/stop the capture process
+    session   — session dir + naming + session.json metadata sidecar
+    state     — active-recording state file (~/.local/state/convorec/current.json)
+
+  On-disk contracts (treat as stable interfaces):
+    ~/.local/state/convorec/current.json  — active recording (pid, paths, start time)
+    <session>/session.json                — per-session metadata (devices, format, times)
+  These are consumed across start/stop/status and by the future transcription
+  step, so keep shape changes backward-compatible or document a migration.
+
+  Reliability invariant: stop sends SIGINT so ffmpeg finalizes FLAC cleanly;
+  escalate to SIGTERM/SIGKILL only after a timeout, warning that the tail may
+  be lost.
+
+  Conventions: conventional-ish commit messages; one OpenSpec change = one
+  squashed commit at completion; no AI attribution in commit messages.
+
+# Per-artifact rules
+rules:
+  specs:
+    - Specs describe WHAT (observable behavior), never HOW — no ffmpeg flags,
+      file paths, or function signatures in specs; those belong in design/tasks.
+    - Scenarios MUST use exactly 4 hashtags (####) and WHEN/THEN form.
+  tasks:
+    - Each change should fit one focused session (~1 hour with a coding agent);
+      flag and suggest a split if larger.

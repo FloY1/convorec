@@ -1,0 +1,249 @@
+name: spec-driven-custom
+version: 1
+description: OpenSpec workflow customised for convorec — proposal → specs → design → tasks, with superpowers integration in apply phase
+artifacts:
+  - id: proposal
+    generates: proposal.md
+    description: Initial proposal document outlining the change
+    template: proposal.md
+    instruction: |
+      Create the proposal document that establishes WHY this change is needed.
+
+      Sections:
+
+      - **Why**: 1-2 sentences on the problem or opportunity. What problem does
+        this solve? Why now?
+      - **What Changes**: Bullet list of changes. Be specific about new
+        capabilities, modifications, or removals. Mark breaking changes with
+        **BREAKING**.
+      - **Prerequisites**: List changes that must be complete before this one.
+        Include the step number in the current sequence (e.g., "Step 2 of 4").
+        Write "None" if no dependencies on other active changes.
+      - **Affected modules**: List the convorec modules touched by this change,
+        using names from the package layout (cli, devices, recorder, session,
+        state, __main__). Write "None" only if the change is confined to
+        packaging/tooling (pyproject.toml, tests, docs).
+      - **External tool usage**: List the external binaries this change invokes
+        or changes how it invokes — `ffmpeg` (capture/encode) and `pactl`
+        (device discovery). Call out any change to the constructed `ffmpeg`
+        command line or the `pactl` queries being parsed. Write "None" if no
+        change to external-process interaction.
+      - **State & session format impact**: Note whether the change alters the
+        on-disk contracts — the active-recording state file
+        (`~/.local/state/convorec/current.json`) or the per-session
+        `session.json` sidecar. These are consumed across `start`/`stop`/`status`
+        and by the future transcription step, so a shape change must stay
+        backward-compatible or document a migration. Write "None" if no format
+        changes.
+      - **Capabilities**: Identify which specs will be created or modified:
+        - **New Capabilities**: List capabilities being introduced. Each becomes a new `specs/<name>/spec.md`. Use kebab-case names (e.g., `audio-capture`, `session-lifecycle`).
+        - **Modified Capabilities**: List existing capabilities whose REQUIREMENTS are changing. Only include if spec-level behavior changes (not just implementation details). Each needs a delta spec file. Check `openspec/specs/` for existing spec names. Leave empty if no requirement changes.
+      - **Impact**: Affected code, CLI surface, dependencies, or systems.
+
+      IMPORTANT: The Capabilities section is critical. It creates the contract
+      between proposal and specs phases. Research existing specs before
+      filling this in. Each capability listed here will need a corresponding
+      spec file.
+
+      Keep it concise (1-2 pages). Focus on the "why" not the "how" —
+      implementation details belong in design.md.
+
+      This is the foundation — specs, design, and tasks all build on this.
+    requires: []
+  - id: specs
+    generates: specs/**/*.md
+    description: Detailed specifications for the change
+    template: spec.md
+    instruction: |
+      Create specification files that define WHAT the system should do.
+
+      Create one spec file per capability listed in the proposal's Capabilities
+      section.
+      - New capabilities: use the exact kebab-case name from the proposal
+        (specs/<capability>/spec.md).
+      - Modified capabilities: use the existing spec folder name from
+        openspec/specs/<capability>/ when creating the delta spec at
+        specs/<capability>/spec.md.
+
+      **Abstraction level — WHAT, not HOW:**
+      Specs describe observable behavior and constraints. They do NOT specify
+      implementation. A good spec can be satisfied by multiple implementations —
+      if only one implementation satisfies it, it's too detailed.
+
+      Leave these for design.md or tasks.md:
+      - Tool/flag choices (e.g., which ffmpeg flags, FLAC vs WAV, pw-record vs
+        ffmpeg, which signal is sent on stop)
+      - File paths, package names, module names, function signatures
+      - Parameter values (e.g., stop-timeout seconds, sample rate, default
+        output directory)
+      - Test file names, test commands, or coverage requirements
+      - Build commands, uv invocations, or install scripts
+
+      Delta operations (use ## headers):
+      - **ADDED Requirements**: New capabilities
+      - **MODIFIED Requirements**: Changed behavior - MUST include full updated
+        content
+      - **REMOVED Requirements**: Deprecated features - MUST include **Reason**
+        and **Migration**
+      - **RENAMED Requirements**: Name changes only - use FROM:/TO: format
+
+      Format requirements:
+      - Each requirement: `### Requirement: <name>` followed by description
+      - Use SHALL/MUST for normative requirements (avoid should/may)
+      - Each scenario: `#### Scenario: <name>` with WHEN/THEN format
+      - **CRITICAL**: Scenarios MUST use exactly 4 hashtags (`####`). Using 3
+        hashtags or bullets will fail silently.
+      - Every requirement MUST have at least one scenario.
+
+      MODIFIED requirements workflow:
+      1. Locate the existing requirement in openspec/specs/<capability>/spec.md
+      2. Copy the ENTIRE requirement block (from `### Requirement:` through all
+         scenarios)
+      3. Paste under `## MODIFIED Requirements` and edit to reflect new behavior
+      4. Ensure header text matches exactly (whitespace-insensitive)
+
+      Common pitfall: Using MODIFIED with partial content loses detail at
+      archive time. If adding new concerns without changing existing behavior,
+      use ADDED instead.
+
+      Example:
+      ```
+      ## ADDED Requirements
+
+      ### Requirement: Recording captures both audio streams
+      The system SHALL capture the microphone and the system output stream into
+      separate lossless tracks within one recording session.
+
+      #### Scenario: Both tracks produced
+      - **WHEN** a recording session is stopped cleanly
+      - **THEN** the session directory contains a microphone track and a system
+        track, each independently playable
+
+      ## REMOVED Requirements
+
+      ### Requirement: Single mixed track
+      **Reason**: Replaced by separate-track capture
+      **Migration**: Mix the two tracks post-hoc if a combined file is needed
+      ```
+
+      Specs should be testable — each scenario is a potential test case.
+
+      **Size check:** After writing the spec files, estimate whether the full
+      change looks implementable in a single focused session (~1 hour with a
+      coding agent). If the change looks too large, include this warning at
+      the bottom of the first spec file:
+
+      > ⚠️ **This change may be larger than one session.** Consider splitting
+      > before continuing to design.
+    requires:
+      - proposal
+  - id: design
+    generates: design.md
+    description: Technical design document with implementation details
+    template: design.md
+    instruction: |
+      Create the design document that explains HOW to implement the change.
+
+      When to include design.md (create only if any apply):
+      - Cross-cutting change (multiple modules) or a new architectural pattern
+      - New external dependency, new external-process interaction, or a change
+        to the on-disk state/session formats
+      - Reliability concerns (clean FLAC finalization, signal handling, stale
+        state recovery) or migration complexity
+      - Ambiguity that benefits from technical decisions before coding
+
+      Sections:
+      - **Context**: Background, current state, constraints, stakeholders
+      - **Goals / Non-Goals**: What this design achieves and explicitly excludes
+      - **Decisions**: Key technical choices with rationale (why X over Y?).
+        Include alternatives considered for each decision.
+      - **Risks / Trade-offs**: Known limitations, things that could go wrong.
+        Format: [Risk] → Mitigation
+      - **Migration Plan**: Steps to roll out, rollback strategy (if applicable)
+      - **Open Questions**: Outstanding decisions or unknowns to resolve
+
+      Focus on architecture and approach, not line-by-line implementation.
+      Reference the proposal for motivation and specs for requirements.
+
+      Good design docs explain the "why" behind technical decisions.
+    requires:
+      - proposal
+  - id: tasks
+    generates: tasks.md
+    description: Implementation checklist with trackable tasks
+    template: tasks.md
+    instruction: |
+      Create the task list that breaks down the implementation work.
+
+      **IMPORTANT: Follow the template below exactly.** The apply phase parses
+      checkbox format to track progress. Tasks not using `- [ ]` won't be
+      tracked.
+
+      Guidelines:
+      - Group related tasks under ## numbered headings
+      - Each task MUST be a checkbox: `- [ ] X.Y Task description`
+      - Tasks should be small enough to complete in one session
+      - Order tasks by dependency (what must be done first?)
+
+      Example:
+      ```
+      ## 1. Setup
+
+      - [ ] 1.1 Create new module structure
+      - [ ] 1.2 Add dependencies to pyproject.toml via uv
+
+      ## 2. Core Implementation
+
+      - [ ] 2.1 Implement ffmpeg command builder
+      - [ ] 2.2 Add pactl device-discovery parsing
+      ```
+
+      Reference specs for what needs to be built, design for how to build it.
+      Each task should be verifiable — you know when it's done.
+
+      **Size check:** After generating the task list, if the change exceeds
+      ~1 hour with a coding agent, include this warning block at the top of
+      tasks.md:
+
+      > ⚠️ **This change looks larger than one session (~1 hour).** Estimated: X hours.
+      > Suggested split: tasks 1.1–2.3 as phase 1; tasks 3.1–4.2 as phase 2.
+
+      **Mandatory Wrap-up:** Always add a final task group at the end of the
+      task list:
+
+      ```
+      ## N. Wrap-up
+
+      - [ ] N.1 Update README.md (and docs/ if present) to reflect the new or
+        changed capability — CLI usage, flags, behavior — then commit
+      ```
+    requires:
+      - specs
+      - design
+apply:
+  requires:
+    - tasks
+  tracks: tasks.md
+  instruction: |
+    Read context files, then work through pending tasks using superpowers skills:
+
+    Before starting implementation on any task group, invoke
+    superpowers:subagent-driven-development to identify which tasks can run in
+    parallel and dispatch independent work to subagents.
+
+    For each task (or each subagent working on a task):
+    - Invoke superpowers:test-driven-development BEFORE writing implementation code
+    - Invoke superpowers:systematic-debugging if blocked or a test fails unexpectedly
+    - Invoke superpowers:verification-before-completion BEFORE marking a task done
+
+    Do NOT invoke superpowers:writing-plans — tasks.md is the plan.
+
+    Mark tasks complete as you go (- [ ] → - [x]) by updating tasks.md.
+    The tasks.md update MUST be included in the same git commit as the
+    implementation — not as a separate step after cleanup. Implementer
+    subagents are responsible for marking their own tasks complete and
+    committing tasks.md alongside their code changes.
+
+    Pause if you hit blockers or need clarification.
+    After completing each logical group of tasks, commit the changes with a
+    descriptive message referencing the task numbers completed.
