@@ -15,8 +15,10 @@ capture and clean-finalization logic lives in one place.
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
+from pathlib import Path
 from datetime import datetime, timezone
 
 # Load the GTK-free helpers as a top-level module: on the system python3 the
@@ -82,6 +84,14 @@ class TrayIndicator:
         self._start_item.connect("activate", self._on_start)
         self._stop_item = Gtk.MenuItem(label="Stop recording")
         self._stop_item.connect("activate", self._on_stop)
+        # Live mode: transcript of the meeting plus alerts when you are called. It starts by
+        # itself with every new recording; this item stops or restarts it by hand.
+        self._live_status_item = Gtk.MenuItem(label="Живой режим: выключен")
+        self._live_status_item.set_sensitive(False)
+        self._live_item = Gtk.MenuItem(label="Включить живой режим")
+        self._live_item.connect("activate", self._on_live)
+        self._live_session: str | None = None  # recording the live mode was auto-started for
+        self._live_procs: list[subprocess.Popen] = []  # polled so a finished live mode is reaped
         open_item = Gtk.MenuItem(label="Open recordings folder")
         open_item.connect("activate", self._on_open_folder)
         quit_item = Gtk.MenuItem(label="Quit")
@@ -92,6 +102,9 @@ class TrayIndicator:
             Gtk.SeparatorMenuItem(),
             self._start_item,
             self._stop_item,
+            Gtk.SeparatorMenuItem(),
+            self._live_status_item,
+            self._live_item,
             Gtk.SeparatorMenuItem(),
             open_item,
             quit_item,
@@ -110,18 +123,35 @@ class TrayIndicator:
         return True  # keep the timer running
 
     def _refresh(self) -> None:
+        self._live_procs = [p for p in self._live_procs if p.poll() is None]
         status = tray_core.read_status(_now())
+        live = tray_core.read_live(_now())
         if status.recording:
             elapsed = _format_elapsed(status.elapsed_seconds)
             self._status_item.set_label(f"● Recording  {elapsed}".rstrip())
             self._indicator.set_icon_full(RECORDING_ICON, "convorec recording")
             self._start_item.set_sensitive(False)
             self._stop_item.set_sensitive(True)
+            action = tray_core.live_autostart(status.session_dir, live, self._live_session)
+            if action == "stop_old":
+                # The previous meeting's live mode only lingers for its notification buttons.
+                try:
+                    os.kill(live.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            elif action == "start":
+                self._start_live(status.session_dir)
+                self._live_session = status.session_dir
+            elif action == "adopt":
+                self._live_session = status.session_dir
         else:
             self._status_item.set_label("Idle")
             self._indicator.set_icon_full(IDLE_ICON, "convorec idle")
             self._start_item.set_sensitive(True)
             self._stop_item.set_sensitive(False)
+        self._live_status_item.set_label(tray_core.live_label(live))
+        self._live_item.set_label("Выключить живой режим" if live.running else "Включить живой режим")
+        self._live_item.set_sensitive(live.running or status.recording)
 
     # --- actions -----------------------------------------------------------
 
@@ -145,6 +175,28 @@ class TrayIndicator:
 
     def _on_stop(self, _item) -> None:
         self._run_convorec("stop")
+
+    def _on_live(self, _item) -> None:
+        live = tray_core.read_live(_now())
+        if live.running:
+            try:
+                os.kill(live.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        else:
+            status = tray_core.read_status(_now())
+            if status.recording:
+                self._start_live(status.session_dir)
+        self._refresh()
+
+    def _start_live(self, session_dir: str) -> None:
+        """Run ``convorec live`` detached; its log goes next to the recording."""
+        try:
+            log = open(Path(session_dir) / "live.log", "a")
+            self._live_procs.append(subprocess.Popen(
+                [self._convorec, "live"], stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True))
+        except OSError as exc:
+            self._notify_error(f"live mode did not start: {exc}")
 
     def _on_open_folder(self, _item) -> None:
         folder = tray_core.recordings_dir()

@@ -4,7 +4,9 @@ version = "0.2.0"
 description = "Record both sides of a conversation — microphone and system output — into two FLAC tracks."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "websockets>=17.4",
+]
 
 [project.scripts]
 convorec = "convorec.cli:main"

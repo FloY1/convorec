@@ -67,7 +67,14 @@ def _is_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    # A finished child its parent has not reaped yet still answers kill(0), but it is a zombie.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.rpartition(")")[2].split()[0] != "Z"
 
 
 def read_status(
@@ -110,6 +117,91 @@ def read_status(
         elapsed_seconds=elapsed,
         session_dir=session_dir,
     )
+
+
+LIVE_STATE_FILE = "live.json"
+LIVE_FILE = "transcript.live.jsonl"
+LIVE_SILENT_AFTER = 120  # seconds without recognized speech before the tray suggests checking the sound
+
+
+@dataclass(frozen=True)
+class LiveStatus:
+    """Whether ``convorec live`` runs, and how long ago it last recognized speech."""
+
+    running: bool
+    pid: int | None = None
+    session_dir: str | None = None
+    speech_age: float | None = None  # seconds since the last recognized utterance, None when none yet
+
+
+def live_state_path(env: Mapping[str, str] | None = None) -> Path:
+    """``convorec live`` writes ``{pid, session_dir}`` here while it runs."""
+    return state_path(env).with_name(LIVE_STATE_FILE)
+
+
+def last_speech_wall(live_file: Path) -> float | None:
+    """Wall time of the newest recognized utterance in a live transcript, read from its tail."""
+    try:
+        with live_file.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 16384))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # the first tail line may be cut in half
+        if event.get("type") in ("final", "speech_end") and event.get("text"):
+            return event.get("wall")
+    return None
+
+
+def read_live(
+    now: datetime,
+    env: Mapping[str, str] | None = None,
+    *,
+    _alive: Callable[[int], bool] = _is_alive,
+) -> LiveStatus:
+    """Read-only snapshot of the live mode from its state file and transcript."""
+    try:
+        st = json.loads(live_state_path(env).read_text())
+        pid = int(st["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return LiveStatus(running=False)
+    if not _alive(pid):
+        return LiveStatus(running=False)
+    wall = last_speech_wall(Path(st["session_dir"]) / LIVE_FILE)
+    age = None if wall is None else max(0.0, now.timestamp() - wall)
+    return LiveStatus(running=True, pid=pid, session_dir=st["session_dir"], speech_age=age)
+
+
+def live_label(live: LiveStatus) -> str:
+    """One menu line telling whether the live mode works."""
+    if not live.running:
+        return "Живой режим: выключен"
+    if live.speech_age is None:
+        return "Живой режим: подключён, речи пока нет"
+    if live.speech_age > LIVE_SILENT_AFTER:
+        return f"⚠ Живой режим: тишина {int(live.speech_age // 60)} мин, проверь звук"
+    return f"Живой режим: слышит, реплика {int(live.speech_age)} с назад"
+
+
+def live_autostart(recording_dir: str, live: LiveStatus, started_for: str | None) -> str | None:
+    """Decide how the tray gets the live mode onto a recording, once per recording.
+
+    ``started_for`` is the recording the tray already handled. A live mode still running
+    for an older recording is only lingering for its notification buttons and gets
+    stopped first, so the new meeting is never left without one.
+    """
+    if recording_dir == started_for:
+        return None
+    if live.running and live.session_dir == recording_dir:
+        return "adopt"
+    if live.running:
+        return "stop_old"
+    return "start"
 
 
 def autostart_path(env: Mapping[str, str] | None = None) -> Path:

@@ -30,6 +30,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="report whether a recording is active")
     sub.add_parser("devices", help="list capturable sources")
 
+    live = sub.add_parser("live", help="live transcript of the system track with alerts when you are called")
+    live.add_argument("--session", help="session directory (default: the active recording)")
+    live.add_argument("--replay", help="stream this audio file instead of the live source, for testing")
+    live.add_argument("--ss", type=float, default=0, help="replay start offset in seconds")
+    live.add_argument("--duration", type=float, default=0, help="replay length in seconds (default: to the end)")
+    live.add_argument("--no-profile", action="store_true", help="skip the Jira and department task profile")
+    live.add_argument("--linger", type=float, default=60,
+                      help="seconds to keep notification buttons working after the stream ends (default: 60, "
+                           "the notification lifetime)")
+    live.add_argument("--system", help="source to transcribe (default: the recording's system track source)")
+
     sub.add_parser("tray", help="run the system-tray indicator")
     install = sub.add_parser(
         "install-tray", help="register the tray indicator to start at login"
@@ -209,6 +220,87 @@ def cmd_install_tray(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_live(args: argparse.Namespace) -> int:
+    import asyncio
+    import json
+    import signal
+    import tempfile
+    import time
+
+    from convorec import live, tray_core, watch  # websockets is only needed for this command
+
+    if args.replay:
+        session_dir = Path(args.session) if args.session else Path(tempfile.mkdtemp(prefix="convorec-replay-"))
+        session_dir.mkdir(parents=True, exist_ok=True)
+        cmd = live.capture_cmd(replay=args.replay, ss=args.ss, duration=args.duration)
+        rec_offset = None
+
+        def should_stop() -> bool:
+            return False
+    else:
+        if args.session:
+            session_dir = Path(args.session).expanduser().resolve()
+            meta = session.read_session(session_dir)
+        else:
+            active = _resolve_active()
+            if active is None:
+                print("error: no active recording; start one with `convorec start`", file=sys.stderr)
+                return 1
+            _, session_dir, meta = active
+        if meta.get("status") != "recording":
+            print(f"error: session {session_dir} is not recording", file=sys.stderr)
+            return 1
+        # The meeting plays where the output is now, which may differ from the device at `start`.
+        device = args.system or devices.default_system()
+        cmd = live.capture_cmd(device=device)
+        rec_offset = round((_now() - datetime.fromisoformat(meta["started_at"])).total_seconds(), 1)
+        checked = {"at": 0.0, "stop": False}
+
+        def should_stop() -> bool:
+            # The recording is over once session.json leaves the recording status.
+            if time.monotonic() - checked["at"] > 3:
+                checked["at"] = time.monotonic()
+                try:
+                    checked["stop"] = session.read_session(session_dir).get("status") != "recording"
+                except (OSError, ValueError):
+                    checked["stop"] = True
+            return checked["stop"]
+
+    # The tray stops the live mode with SIGTERM. Exit through the finally below so the state file goes too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    live_state = tray_core.live_state_path()
+    if not args.replay:
+        running = tray_core.read_live(_now())
+        if running.running:
+            print(f"error: live mode already runs (pid {running.pid})", file=sys.stderr)
+            return 1
+        live_state.parent.mkdir(parents=True, exist_ok=True)
+        live_state.write_text(json.dumps({"pid": os.getpid(), "session_dir": str(session_dir)}) + "\n")
+    try:
+        cfg = watch.load_config()
+        profile = {} if args.no_profile else watch.build_profile(cfg)
+        live.log(f"session {session_dir}; source {cmd[cmd.index('-i') + 1]}; profile: "
+                 f"{len(profile.get('tasks', []))} tasks, {len(profile.get('topics', []))} topics")
+        watcher = watch.Watcher(session_dir=session_dir, cfg=cfg, profile=profile)
+        transcriber = live.LiveTranscriber(out_dir=session_dir, cmd=cmd, keyterms=watch.keyterms(cfg, profile),
+                                           on_event=watcher.on_event, should_stop=should_stop, rec_offset=rec_offset)
+        try:
+            asyncio.run(transcriber.run())
+        except KeyboardInterrupt:
+            live.log("interrupted")
+        watcher.drain(timeout=120)
+        watcher.linger(args.linger)
+        live.log(f"done: {session_dir / live.LIVE_FILE}, mentions: {len(watcher.mentions)}")
+    finally:
+        # A newer live mode may already own the file once this one only lingered for clicks.
+        try:
+            if not args.replay and json.loads(live_state.read_text()).get("pid") == os.getpid():
+                live_state.unlink()
+        except (OSError, ValueError):
+            pass
+    return 0
+
+
 _HANDLERS = {
     "start": cmd_start,
     "stop": cmd_stop,
@@ -216,6 +308,7 @@ _HANDLERS = {
     "devices": cmd_devices,
     "tray": cmd_tray,
     "install-tray": cmd_install_tray,
+    "live": cmd_live,
 }
 
 
